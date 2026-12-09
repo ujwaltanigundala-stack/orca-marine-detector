@@ -6,7 +6,7 @@ from ultralytics import YOLO
 
 # Replace YOUR_GITHUB_USERNAME with your actual GitHub username
 MODEL_URL = "https://github.com/ujwaltanigundala-stack/orca-marine-detector/releases/download/v1.0/best.pt"
-MODEL_PATH = "best.pt"
+MODEL_PATH = "best.zip"
 
 st.set_page_config(page_title="ORCA Marine Species Detector", page_icon="🐠", layout="wide")
 st.title("🐠 ORCA Marine Species Detector (YOLO26m)")
