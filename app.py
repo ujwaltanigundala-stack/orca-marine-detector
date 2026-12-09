@@ -1,12 +1,12 @@
-﻿import io, os, time, urllib.request
+import io, os, time, zipfile
+import requests
 import pandas as pd
 import streamlit as st
 from PIL import Image
 from ultralytics import YOLO
 
-# Replace YOUR_GITHUB_USERNAME with your actual GitHub username
-MODEL_URL = "https://github.com/ujwaltanigundala-stack/orca-marine-detector/releases/download/v1.0/best.pt"
-MODEL_PATH = "best.zip"
+MODEL_URL = "https://github.com/ujwaltanigundala-stack/orca-marine-detector/releases/download/v1.0/best.zip"
+MODEL_PATH = "best.pt"
 
 st.set_page_config(page_title="ORCA Marine Species Detector", page_icon="🐠", layout="wide")
 st.title("🐠 ORCA Marine Species Detector (YOLO26m)")
@@ -18,7 +18,26 @@ conf_thresh = st.sidebar.slider("Confidence Threshold", 0.10, 0.90, 0.45, 0.05)
 def load_model():
     if not os.path.exists(MODEL_PATH):
         with st.spinner("Downloading trained YOLO26m model (first boot only)..."):
-            urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+            r = requests.get(MODEL_URL, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True, timeout=120)
+            r.raise_for_status()
+            raw_file = "downloaded_model.bin"
+            with open(raw_file, "wb") as f:
+                f.write(r.content)
+
+            # Handle both cases: a zip containing best.pt OR a .pt file renamed to .zip
+            extracted = False
+            if zipfile.is_zipfile(raw_file):
+                with zipfile.ZipFile(raw_file, "r") as z:
+                    pt_files = [n for n in z.namelist() if n.endswith(".pt")]
+                    if pt_files:
+                        with z.open(pt_files[0]) as src, open(MODEL_PATH, "wb") as dst:
+                            dst.write(src.read())
+                        extracted = True
+            if not extracted:
+                os.replace(raw_file, MODEL_PATH)
+            elif os.path.exists(raw_file):
+                os.remove(raw_file)
+
     return YOLO(MODEL_PATH)
 
 model = load_model()
