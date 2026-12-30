@@ -1,12 +1,18 @@
-import io, os, time, zipfile
+import hashlib, io, time
+from pathlib import Path
 import requests
 import pandas as pd
 import streamlit as st
 from PIL import Image
 from ultralytics import YOLO
 
-MODEL_URL = "https://github.com/ujwaltanigundala-stack/orca-marine-detector/releases/download/v1.0/best.zip"
-MODEL_PATH = "best.pt"
+RELEASE = "https://github.com/ujwaltanigundala-stack/orca-marine-detector/releases/download/v1.0/"
+V2 = "ORCA v2 · 502 labels"
+V1 = "ORCA v1 · 24 groups"
+MODELS = {
+    V2: ("best2.zip", "72bab5d5db0b112e168a5821bbd0bffd96fe511f00ffbaa8b440e2d7997b410a", 502),
+    V1: ("best.zip", "ff65dbe0d53aa51b81e7077dec7419d0cbd4180c7a99a24d5b1ded36504383e3", 24),
+}
 
 # Scientific -> Common English Name mapping for all 24 ORCA classes
 ENGLISH_NAMES = {
@@ -44,33 +50,28 @@ WIKI_OVERRIDES = {
 
 st.set_page_config(page_title="ORCA Marine Species Detector", page_icon="🐠", layout="wide")
 st.title("🐠 ORCA Marine Species Detector (YOLO26m)")
-st.caption("Upload any underwater image to detect marine organisms with Scientific & English labels, reference photos, and live descriptions.")
+st.caption("Upload any underwater image to detect marine organisms with model labels, reference photos, and live descriptions.")
 
 conf_thresh = st.sidebar.slider("Confidence Threshold", 0.10, 0.90, 0.45, 0.05)
 
 @st.cache_resource
-def load_model():
-    if not os.path.exists(MODEL_PATH):
-        with st.spinner("Downloading trained YOLO26m model (first boot only)..."):
-            r = requests.get(MODEL_URL, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True, timeout=120)
-            r.raise_for_status()
-            raw_file = "downloaded_model.bin"
-            with open(raw_file, "wb") as f:
-                f.write(r.content)
-
-            extracted = False
-            if zipfile.is_zipfile(raw_file):
-                with zipfile.ZipFile(raw_file, "r") as z:
-                    pt_files = [n for n in z.namelist() if n.endswith(".pt")]
-                    if pt_files:
-                        with z.open(pt_files[0]) as src, open(MODEL_PATH, "wb") as dst:
-                            dst.write(src.read())
-                        extracted = True
-            if not extracted:
-                os.replace(raw_file, MODEL_PATH)
-            elif os.path.exists(raw_file):
-                os.remove(raw_file)
-    return YOLO(MODEL_PATH)
+def load_model(version):
+    asset, digest, count = MODELS[version]
+    # Both release assets are raw PyTorch checkpoints, despite the .zip suffixes.
+    path = Path(asset).with_suffix(".pt")
+    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        with st.spinner(f"Downloading {version}..."):
+            response = requests.get(RELEASE + asset, timeout=120)
+            response.raise_for_status()
+            if hashlib.sha256(response.content).hexdigest() != digest:
+                raise ValueError("Unexpected model checksum")
+            temp = path.with_suffix(".part")
+            temp.write_bytes(response.content)
+            temp.replace(path)
+    detector = YOLO(str(path))
+    if len(detector.names) != count:
+        raise ValueError("Unexpected model label count")
+    return detector
 
 @st.cache_data(ttl=86400)
 def fetch_species_info(scientific_name: str):
@@ -94,7 +95,16 @@ def fetch_species_info(scientific_name: str):
         pass
     return "Description temporarily unavailable. Check your internet connection.", "", ""
 
-model = load_model()
+version = st.sidebar.selectbox("Detection model", [V2, V1])
+try:
+    model = load_model(version)
+except Exception:
+    if version == V1:
+        raise
+    st.warning("ORCA v2 could not load. Using ORCA v1 for this session.")
+    version = V1
+    model = load_model(version)
+st.sidebar.caption(f"Active model: {version}")
 uploaded_file = st.file_uploader("Upload an underwater image", type=["jpg", "jpeg", "png", "webp"])
 
 if uploaded_file is not None:
@@ -107,24 +117,31 @@ if uploaded_file is not None:
         elapsed_ms = (time.perf_counter() - t0) * 1000
 
     # 1. Scientific-labeled image
-    sci_pil = Image.fromarray(res.plot()[:, :, ::-1])
+    if version == V1:
+        sci_pil = Image.fromarray(res.plot()[:, :, ::-1])
 
     # 2. English-labeled image
     orig_names = dict(res.names)
-    res.names = {k: ENGLISH_NAMES.get(v, v) for k, v in orig_names.items()}
+    if version == V1:
+        res.names = {k: ENGLISH_NAMES.get(v, v) for k, v in orig_names.items()}
     eng_pil = Image.fromarray(res.plot()[:, :, ::-1])
-    res.names = orig_names
+    if version == V1:
+        res.names = orig_names
 
-    # Display all 3 views side by side
-    col1, col2, col3 = st.columns(3)
+    # Only v1 has a separate English translation table
+    if version == V1:
+        col1, col2, col3 = st.columns(3)
+    else:
+        col1, col3 = st.columns(2)
     with col1:
         st.subheader("Original Image")
         st.image(image, use_container_width=True)
-    with col2:
-        st.subheader("Scientific Names")
-        st.image(sci_pil, use_container_width=True)
+    if version == V1:
+        with col2:
+            st.subheader("Scientific Names")
+            st.image(sci_pil, use_container_width=True)
     with col3:
-        st.subheader(f"English Names ({len(res.boxes)} found · {elapsed_ms:.0f} ms)")
+        st.subheader(f"{'English Names' if version == V1 else 'Detections'} ({len(res.boxes)} found · {elapsed_ms:.0f} ms)")
         st.image(eng_pil, use_container_width=True)
 
     if len(res.boxes) > 0:
@@ -139,8 +156,7 @@ if uploaded_file is not None:
             x1, y1, x2, y2 = b.xyxy[0].tolist()
 
             rows.append({
-                "English Name": eng_name,
-                "Scientific Name": sci_name,
+                **({"English Name": eng_name, "Scientific Name": sci_name} if version == V1 else {"Model Label": sci_name}),
                 "Confidence (%)": round(conf * 100, 1),
                 "Bounding Box [x1, y1, x2, y2]": str([round(v, 1) for v in (x1, y1, x2, y2)]),
             })
@@ -190,7 +206,7 @@ if uploaded_file is not None:
                 else:
                     st.info("No reference photo available.")
             with c_txt:
-                st.markdown(f"### {info['eng']} *({sci_name})*")
+                st.markdown(f"### {info['eng']} *({sci_name})*" if version == V1 else f"### {sci_name}")
                 st.markdown(f"**Detected Count:** {info['count']}  |  **Top Confidence:** {info['best_conf']*100:.1f}%")
                 st.write(desc)
                 if wiki_url:
@@ -205,7 +221,7 @@ if uploaded_file is not None:
         buf = io.BytesIO()
         eng_pil.save(buf, format="PNG")
         st.download_button(
-            "⬇️ Download English-Labeled Image",
+            "⬇️ Download English-Labeled Image" if version == V1 else "⬇️ Download Labeled Image",
             buf.getvalue(),
             "orca_detected_english.png",
             "image/png",
